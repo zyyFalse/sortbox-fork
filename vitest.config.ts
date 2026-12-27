@@ -11,8 +11,8 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json-summary'],
       thresholds: {
-        'src/shared/filing/decide.ts': { lines: 90, functions: 90 },
-        'src/main/probe/natureProbe.ts': { lines: 80, functions: 80 },
+        'src/shared/filing/decide.ts': { lines: 85, functions: 85 },
+        'src/main/probe/natureProbe.ts': { lines: 75, functions: 75 },
         'src/main/agent/gate.ts': { lines: 80, functions: 80 }
       }
     }

@@ -1,7 +1,8 @@
 /**
- * 弹出系统的选择文件夹窗口。只能在主进程调用。
+ * Electron 系统文件夹对话框与在系统文件资源管理器中定位文件。
  */
 import { createRequire } from 'node:module';
+import { stat } from 'node:fs/promises';
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -10,7 +11,7 @@ interface OpenResult {
   filePaths: string[];
 }
 
-interface ElectronDialog {
+interface ElectronSystem {
   dialog: {
     showOpenDialog(
       window: unknown,
@@ -21,13 +22,17 @@ interface ElectronDialog {
     getFocusedWindow(): unknown;
     getAllWindows(): unknown[];
   };
+  shell: {
+    showItemInFolder(fullPath: string): void;
+    openPath(fullPath: string): Promise<string>;
+  };
 }
 
-function electron(): ElectronDialog {
-  return nodeRequire('electron') as ElectronDialog;
+function electron(): ElectronSystem {
+  return nodeRequire('electron') as ElectronSystem;
 }
 
-/** 用户取消时返回 null。 */
+/** 弹出系统文件夹选择框，用户取消时返回 null。 */
 export async function pickDirectory(title: string): Promise<string | null> {
   const windows = electron().BrowserWindow;
   const host = windows.getFocusedWindow() ?? windows.getAllWindows()[0];
@@ -39,4 +44,17 @@ export async function pickDirectory(title: string): Promise<string | null> {
     return null;
   }
   return result.filePaths[0] ?? null;
+}
+
+/** 在系统资源管理器中打开目录或高亮文件。 */
+export async function revealInExplorer(targetPath: string): Promise<void> {
+  if (!targetPath) {
+    return;
+  }
+  const info = await stat(targetPath).catch(() => null);
+  if (info?.isDirectory()) {
+    await electron().shell.openPath(targetPath);
+    return;
+  }
+  electron().shell.showItemInFolder(targetPath);
 }

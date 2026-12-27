@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, Menu } from 'electron';
+import { SortboxBackend } from './app/SortboxBackend';
 import { dataDirFromUserData, dbFileIn } from './core/paths';
-import { Database } from './storage/sqlite/Database';
-import { FilingApp } from './app/FilingApp';
 import { registerIpc } from './ipc/register';
+import { Database } from './storage/sqlite/Database';
 
 const locked = app.requestSingleInstanceLock();
 if (!locked) {
@@ -20,17 +20,23 @@ if (dataOverride) {
 
 if (locked) {
   let database: Database | null = null;
-  let filing: FilingApp | null = null;
+  let backend: SortboxBackend | null = null;
 
   void app.whenReady().then(() => {
     loadProjectEnv();
+    Menu.setApplicationMenu(null);
     database = new Database(dbFileIn(dataDirFromUserData(app.getPath('userData'))));
-    filing = new FilingApp(database);
-    registerIpc(filing);
-    const window = new BrowserWindow({
-      width: 1100,
-      height: 720,
+    backend = new SortboxBackend(database);
+    registerIpc(backend);
+
+    const win = new BrowserWindow({
+      width: 1240,
+      height: 800,
+      minWidth: 980,
+      minHeight: 660,
       title: '分拣匣',
+      backgroundColor: '#FAF9F6',
+      autoHideMenuBar: true,
       webPreferences: {
         preload: path.join(__dirname, '../preload/index.js'),
         contextIsolation: true,
@@ -38,31 +44,35 @@ if (locked) {
         sandbox: true
       }
     });
-    filing.setNotifier((notice) => {
-      if (!window.isDestroyed()) {
-        window.webContents.send('filing:notice', notice);
+
+    backend.setNotifiers(
+      (notice) => {
+        if (!win.isDestroyed()) {
+          win.webContents.send('sortbox:notice', notice);
+        }
+      },
+      (progress) => {
+        if (!win.isDestroyed()) {
+          win.webContents.send('sortbox:progress', progress);
+        }
       }
-    });
-    filing.setProgressNotifier((progress) => {
-      if (!window.isDestroyed()) {
-        window.webContents.send('filing:progress', progress);
-      }
-    });
+    );
+
     const devUrl = process.env['ELECTRON_RENDERER_URL'];
     if (devUrl) {
-      void window.loadURL(devUrl);
+      void win.loadURL(devUrl);
     } else {
-      void window.loadFile(path.join(__dirname, '../renderer/index.html'));
+      void win.loadFile(path.join(__dirname, '../renderer/index.html'));
     }
   });
 
   app.on('will-quit', () => {
-    filing?.stopWatch();
+    backend?.stopAll();
     database?.close();
   });
 }
 
-/** 只补上进程里还没有的变量。已有的环境变量优先。 */
+/** 启动时读取仓库根 .env，已存在的系统环境变量优先。 */
 function loadProjectEnv(): void {
   let text = '';
   try {

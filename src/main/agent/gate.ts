@@ -1,38 +1,68 @@
 /**
- * 移动闸门只接受资料编号和文件夹编号。
- * 目标路径由文件夹记录自己算出，调用方不能传入自由路径。
+ * 安全移动闸门：所有对用户文件的归档移动与事务撤销必须经此校验。
+ * 强制校验目标目录严格位于归档根内，阻止路径穿越与非法文件名。
  */
+import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { sanitizeFolderLabel, sanitizeSuggestedFileName } from '@shared/filing/decide';
 import { isPathInside } from '../core/paths';
-import { FileActionError, moveFile } from './move';
-import type { FilingRepository } from '../storage/sqlite/FilingRepository';
+import { FileActionError, moveFile, removeDirIfEmpty, restoreFile } from './move';
+
+export interface CommitMoveResult {
+  actualPath: string;
+  folderDirectory: string;
+  folderLabel: string;
+  createdFolder: boolean;
+  finalFileName: string;
+  renamed: boolean;
+}
 
 export class MoveGate {
-  constructor(
-    private readonly repo: FilingRepository,
-    private readonly archiveRoot: string
-  ) {}
+  constructor(private readonly archiveRoot: string) {}
 
-  async commit(materialId: number, folderId: number): Promise<{ actualPath: string; renamed: boolean }> {
-    const material = this.repo.getMaterial(materialId);
-    const folder = this.repo.getFolder(folderId);
-    if (!material || !folder) {
-      throw new FileActionError('记录不存在');
+  async commit(
+    sourcePath: string,
+    rawFolderLabel: string,
+    suggestedName?: string | null
+  ): Promise<CommitMoveResult> {
+    const label = sanitizeFolderLabel(rawFolderLabel);
+    if (!label) {
+      throw new FileActionError(`不合法的文件夹名称：${rawFolderLabel}`);
     }
-    if (!isPathInside(folder.directory, this.archiveRoot)) {
-      throw new FileActionError('文件夹不在归档根内');
+    const folderDirectory = path.join(this.archiveRoot, label);
+    if (!isPathInside(folderDirectory, this.archiveRoot)) {
+      throw new FileActionError('目标文件夹不在归档根目录内');
     }
-    const desired = path.join(folder.directory, material.fileName);
-    if (!isPathInside(desired, folder.directory)) {
-      throw new FileActionError('目标不在文件夹内');
+    const existedBefore = Boolean((await stat(folderDirectory).catch(() => null))?.isDirectory());
+    if (!existedBefore) {
+      await mkdir(folderDirectory, { recursive: true });
     }
-    try {
-      return await moveFile(material.currentPath, desired);
-    } catch (error) {
-      if (error instanceof FileActionError) {
-        throw error;
-      }
-      throw new FileActionError(error instanceof Error ? error.message : '移动失败');
+    const originalFileName = path.basename(sourcePath);
+    const safeNewName = suggestedName ? sanitizeSuggestedFileName(suggestedName, originalFileName) : null;
+    const targetFileName = safeNewName ?? originalFileName;
+    const desired = path.join(folderDirectory, targetFileName);
+    if (!isPathInside(desired, folderDirectory)) {
+      throw new FileActionError('目标文件路径越界');
     }
+    const moved = await moveFile(sourcePath, desired);
+    return {
+      actualPath: moved.actualPath,
+      folderDirectory,
+      folderLabel: label,
+      createdFolder: !existedBefore,
+      finalFileName: path.basename(moved.actualPath),
+      renamed: Boolean(safeNewName) || moved.renamed
+    };
+  }
+
+  async undo(currentPath: string, originalPath: string): Promise<{ restoredPath: string }> {
+    return restoreFile(currentPath, originalPath);
+  }
+
+  async cleanupEmptyFolder(folderDirectory: string): Promise<boolean> {
+    if (!isPathInside(folderDirectory, this.archiveRoot) || folderDirectory === this.archiveRoot) {
+      return false;
+    }
+    return removeDirIfEmpty(folderDirectory);
   }
 }

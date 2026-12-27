@@ -1,10 +1,10 @@
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
-import type { DiskFile, FolderRow } from '@shared/types/api';
+import type { DiskFile, FolderRow, MaterialDetail } from '@shared/types/api';
 import { isPathInside, pathKey } from '../core/paths';
 import { fileExtension } from '../model/naming';
 
-/** 整理后的目录里实际存在的子文件夹。不读取数据库里残留的名称。 */
+/** 读取归档根目录下真实存在的子文件夹及其中前 5 个示例文件名。 */
 export async function readArchiveFolders(archiveRoot: string): Promise<FolderRow[]> {
   if (!archiveRoot) {
     return [];
@@ -13,7 +13,7 @@ export async function readArchiveFolders(archiveRoot: string): Promise<FolderRow
   if (!rootInfo?.isDirectory()) {
     return [];
   }
-  const entries = await readdir(archiveRoot, { withFileTypes: true });
+  const entries = await readdir(archiveRoot, { withFileTypes: true }).catch(() => []);
   const used = new Set<number>();
   const folders: FolderRow[] = [];
   for (const entry of entries) {
@@ -26,24 +26,25 @@ export async function readArchiveFolders(archiveRoot: string): Promise<FolderRow
       continue;
     }
     const nested = await readdir(directory, { withFileTypes: true }).catch(() => []);
+    const fileNames = nested.filter((item) => item.isFile()).map((item) => item.name);
     folders.push({
       id: uniqueId(directory, used),
       label: entry.name,
-      kind: 'builtin',
       directory,
       createdAt: Math.round(info.mtimeMs),
-      fileCount: nested.filter((item) => item.isFile()).length
+      fileCount: fileNames.length,
+      sampleFiles: fileNames.slice(0, 5)
     });
   }
   folders.sort((left, right) => left.label.localeCompare(right.label, 'zh-CN'));
   return folders;
 }
 
-/** 只列出目录自己这一层的文件。目录必须位于给定根里面。 */
+/** 列出指定目录顶层的所有普通文件，并关联资料库中的 AI 摘要、标签与来源路径。 */
 export async function describeDirectory(
   root: string,
   directory: string,
-  lookup: (filePath: string) => { originPath: string | null; stayReason: string | null } | null
+  lookup: (filePath: string) => MaterialDetail | null
 ): Promise<DiskFile[]> {
   if (!root || !directory || !isPathInside(directory, root)) {
     return [];
@@ -53,7 +54,7 @@ export async function describeDirectory(
     return [];
   }
   const label = pathKey(directory) === pathKey(root) ? null : path.basename(directory);
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   const files: DiskFile[] = [];
   for (const entry of entries) {
     if (!entry.isFile()) {
@@ -72,11 +73,13 @@ export async function describeDirectory(
       modifiedAt: Math.round(fileInfo.mtimeMs),
       path: full,
       originPath: known?.originPath ?? null,
-      folderLabel: label,
-      stayReason: known?.stayReason ?? null
+      folderLabel: label ?? known?.folderLabel ?? null,
+      stayReason: known?.stayReason ?? null,
+      aiSummary: known?.aiSummary ?? null,
+      tags: known?.tags ?? []
     });
   }
-  files.sort((left, right) => left.fileName.localeCompare(right.fileName, 'zh-CN'));
+  files.sort((left, right) => right.modifiedAt - left.modifiedAt);
   return files;
 }
 

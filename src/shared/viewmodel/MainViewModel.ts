@@ -1,211 +1,188 @@
-import { DEFAULT_MODEL_ID, modelChoices } from '@shared/filing/models';
-import type { ContentNavigationService, MenuNavigationService, RootNavigationService } from '@shared/navigation/services';
-import { ContentNavigationConstant, MenuNavigationConstant, RootNavigationConstant } from '@shared/navigation/constants';
-import type { DiskFile, FilingApi, FolderRow, MaterialRow, RoundMoveRow, RoundPreviewRow, RoundRow } from '@shared/types/api';
+import {
+  MenuNavigationConstant,
+  RootNavigationConstant
+} from '@shared/navigation/constants';
+import type {
+  ContentStackEntry,
+  IContentNavigationService,
+  IMenuNavigationService,
+  IRootNavigationService
+} from '@shared/navigation/services';
+import type { IAlertService, IWorkspaceService } from '@shared/services/interfaces';
+import type { FilingProgress } from '@shared/types/api';
+import { IDLE_PROGRESS } from '@shared/types/api';
 import { ViewModelBase, type ViewModelBaseState } from './ViewModelBase';
-import { DashboardViewModel, FileDetailViewModel } from './DashboardViewModel';
 
-interface MainState extends ViewModelBaseState {
-  root: string;
-  menu: string;
-  content: string | null;
-  folders: FolderRow[];
-  watchFiles: DiskFile[];
-  folderFiles: DiskFile[];
-  history: RoundRow[];
-  inspected: DiskFile | null;
-  materials: MaterialRow[];
-  round: RoundRow | null;
-  roundMoves: RoundMoveRow[];
-  roundPreviews: RoundPreviewRow[];
-  folder: FolderRow | null;
-  keyword: string;
-  modelId: string;
-  modelProvider: 'openai' | 'deepseek';
-  modelSecret: string;
-  filingHint: string;
-  modelNotice: string;
-  modelChoices: Array<{ id: string; label: string }>;
+export interface ParameterizedViewModel {
+  setParameter(param: unknown): void;
 }
 
-/** 根、菜单、内容三层导航。文件详情通过 setParameter 接收编号。 */
+export interface RefreshableViewModel {
+  refresh(): Promise<void>;
+}
+
+export interface MainShellState extends ViewModelBaseState {
+  root: string;
+  menu: string;
+  contentStack: ContentStackEntry[];
+  draftCount: number;
+  watching: boolean;
+  progress: FilingProgress;
+}
+
+/**
+ * 三层导航主视图模型：
+ * - 根层：Initialization / Main
+ * - 菜单层：切换主功能区并清空详情栈
+ * - 内容层：维护真实返回栈 contentStack，入栈时通过 SetParameter 统一注入参数
+ */
 export class MainViewModel
-  extends ViewModelBase<void, MainState>
-  implements RootNavigationService, MenuNavigationService, ContentNavigationService
+  extends ViewModelBase<void, MainShellState>
+  implements IRootNavigationService, IMenuNavigationService, IContentNavigationService
 {
-  readonly dashboard: DashboardViewModel;
-  readonly fileDetail: FileDetailViewModel;
+  private readonly parameterTargets = new Map<string, ParameterizedViewModel>();
+  private readonly refreshTargets = new Map<string, RefreshableViewModel>();
 
-  constructor(private readonly api: FilingApi) {
+  constructor(
+    private readonly workspace: IWorkspaceService,
+    private readonly alerts: IAlertService
+  ) {
     super({
-      loading: false,
+      loading: true,
       error: null,
-      root: RootNavigationConstant.INITIALIZATION,
+      root: RootNavigationConstant.MAIN,
       menu: MenuNavigationConstant.DASHBOARD,
-      content: null,
-      folders: [],
-      watchFiles: [],
-      folderFiles: [],
-      history: [],
-      inspected: null,
-      materials: [],
-      round: null,
-      roundMoves: [],
-      roundPreviews: [],
-      folder: null,
-      keyword: '',
-      modelId: DEFAULT_MODEL_ID,
-      modelProvider: 'openai',
-      modelSecret: '',
-      filingHint: '',
-      modelNotice: '',
-      modelChoices: modelChoices('openai')
+      contentStack: [],
+      draftCount: 0,
+      watching: false,
+      progress: { ...IDLE_PROGRESS }
     });
-    this.dashboard = new DashboardViewModel(api);
-    this.fileDetail = new FileDetailViewModel(api);
   }
 
-  async enter(): Promise<void> {
-    this.navigateRoot(RootNavigationConstant.MAIN);
-    await this.refresh();
+  registerParameterTarget(pageKey: string, vm: ParameterizedViewModel): void {
+    this.parameterTargets.set(pageKey, vm);
   }
 
-  async finishSetup(watchDir: string, archiveRoot: string): Promise<void> {
-    await this.api.completeSetup(watchDir, archiveRoot);
-    this.navigateRoot(RootNavigationConstant.MAIN);
-    await this.refresh();
+  registerRefreshTarget(pageKey: string, vm: RefreshableViewModel): void {
+    this.refreshTargets.set(pageKey, vm);
   }
 
-  async refresh(): Promise<void> {
-    const [folders, watchFiles, history, materials] = await Promise.all([
-      this.api.listFolders(),
-      this.api.listWatchFiles(),
-      this.api.listRounds(),
-      this.api.listMaterials(this.getState().keyword)
-    ]);
-    this.setState({ folders, watchFiles, history, materials });
-    await this.dashboard.refresh();
+  activePageKey(): string {
+    const state = this.getState();
+    if (state.root === RootNavigationConstant.INITIALIZATION) {
+      return RootNavigationConstant.INITIALIZATION;
+    }
+    const top = state.contentStack[state.contentStack.length - 1];
+    return top ? top.key : state.menu;
   }
 
-  async search(keyword: string): Promise<void> {
-    this.setState({ keyword });
-    this.setState({ materials: await this.api.listMaterials(keyword) });
-    this.navigateContent(ContentNavigationConstant.RESULT, keyword);
+  async bootstrap(): Promise<void> {
+    this.setState({ loading: true, error: null });
+    try {
+      const dash = await this.workspace.getDashboard();
+      const targetRoot = dash.ready
+        ? RootNavigationConstant.MAIN
+        : RootNavigationConstant.INITIALIZATION;
+      this.setState({
+        loading: false,
+        root: targetRoot,
+        draftCount: dash.draftPlan?.totalCount ?? 0,
+        watching: dash.watch.watching,
+        progress: dash.progress
+      });
+      await this.refreshCurrentView();
+    } catch (error) {
+      this.captureError(error, '初始化工作台失败');
+    }
+  }
+
+  async syncBadges(): Promise<void> {
+    try {
+      const dash = await this.workspace.getDashboard();
+      this.setState({
+        draftCount: dash.draftPlan?.totalCount ?? 0,
+        watching: dash.watch.watching,
+        progress: dash.progress
+      });
+    } catch {
+      // 徽标同步失败不打断当前页面操作
+    }
   }
 
   navigateRoot(key: string): void {
-    this.setState({ root: key, content: null });
+    this.setState({ root: key, contentStack: [] });
+    void this.refreshCurrentView();
   }
 
   navigateMenu(key: string): void {
-    this.setState({ menu: key, content: null, inspected: null, folderFiles: [] });
-    if (key === MenuNavigationConstant.SETTINGS) {
-      void this.loadModelSettings();
-      return;
-    }
-    void this.refresh();
+    this.setState({
+      root: RootNavigationConstant.MAIN,
+      menu: key,
+      contentStack: []
+    });
+    void this.refreshCurrentView();
+    void this.syncBadges();
   }
 
-  noteExternal(notice: string): void {
-    this.dashboard.showNotice(notice);
-    void this.refresh();
-  }
-
-  navigateContent(key: string, parameter: unknown): void {
-    this.setState({ content: key });
-    if (key === ContentNavigationConstant.FILE_DETAIL && isDiskFile(parameter)) {
-      this.setState({ inspected: parameter });
-    }
-    if (key === ContentNavigationConstant.FILE_DETAIL && typeof parameter === 'number') {
-      this.setState({ inspected: null });
-      this.fileDetail.setParameter(parameter);
-    }
-    if (key === ContentNavigationConstant.FOLDER_DETAIL && typeof parameter === 'string') {
-      void this.loadFolder(parameter);
-    }
-    if (key === ContentNavigationConstant.ROUND_DETAIL && typeof parameter === 'number') {
-      void this.loadRound(parameter);
+  pushContent(key: string, parameter?: unknown): void {
+    const entry: ContentStackEntry = { key, parameter };
+    const nextStack = [...this.getState().contentStack, entry];
+    this.setState({
+      root: RootNavigationConstant.MAIN,
+      contentStack: nextStack
+    });
+    const target = this.parameterTargets.get(key);
+    if (target) {
+      target.setParameter(parameter);
     }
   }
 
   goBack(): void {
-    this.setState({ content: null, inspected: null });
+    const stack = this.getState().contentStack;
+    if (stack.length === 0) {
+      return;
+    }
+    const nextStack = stack.slice(0, -1);
+    this.setState({ contentStack: nextStack });
+    const top = nextStack[nextStack.length - 1];
+    if (top) {
+      const target = this.parameterTargets.get(top.key);
+      if (target) {
+        target.setParameter(top.parameter);
+      }
+      return;
+    }
+    void this.refreshCurrentView();
   }
 
-  setModelProvider(provider: string): void {
-    const next = provider === 'deepseek' ? 'deepseek' : 'openai';
-    const choices = modelChoices(next);
-    this.setState({
-      modelProvider: next,
-      modelChoices: choices,
-      modelId: choices[0]?.id ?? DEFAULT_MODEL_ID,
-      modelSecret: ''
-    });
-  }
-
-  setModelId(modelId: string): void {
-    const chosen = modelChoices(this.getState().modelProvider).find((choice) => choice.id === modelId);
-    if (chosen) {
-      this.setState({ modelId: chosen.id });
+  clearContent(): void {
+    if (this.getState().contentStack.length > 0) {
+      this.setState({ contentStack: [] });
+      void this.refreshCurrentView();
     }
   }
 
-  setModelSecret(secret: string): void {
-    this.setState({ modelSecret: secret });
+  canGoBack(): boolean {
+    return this.getState().contentStack.length > 0;
   }
 
-  setFilingHint(hint: string): void {
-    this.setState({ filingHint: hint });
+  noteExternalNotice(notice: string): void {
+    if (notice.trim()) {
+      this.alerts.notify('info', notice);
+    }
+    void this.syncBadges();
+    void this.refreshCurrentView();
   }
 
-  async loadModelSettings(): Promise<void> {
-    const settings = await this.api.getModelSettings();
-    this.setState({
-      modelProvider: settings.provider,
-      modelId: settings.modelId,
-      modelSecret: settings.secret,
-      filingHint: settings.hint,
-      modelChoices: settings.choices,
-      modelNotice: ''
-    });
+  noteProgress(progress: FilingProgress): void {
+    this.setState({ progress });
   }
 
-  async saveModelSettings(): Promise<void> {
-    const { modelProvider, modelId, modelSecret, filingHint } = this.getState();
-    try {
-      await this.api.saveModelSettings(modelProvider, modelId, modelSecret, filingHint);
-      const settings = await this.api.getModelSettings();
-      this.setState({
-        modelProvider: settings.provider,
-        modelId: settings.modelId,
-        modelSecret: settings.secret,
-        filingHint: settings.hint,
-        modelChoices: settings.choices,
-        modelNotice: '已保存',
-        error: null
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '保存失败';
-      this.setState({ modelNotice: message });
+  async refreshCurrentView(): Promise<void> {
+    const key = this.activePageKey();
+    const target = this.refreshTargets.get(key);
+    if (target) {
+      await target.refresh();
     }
   }
-
-  private async loadFolder(directory: string): Promise<void> {
-    const folder = this.getState().folders.find((item) => item.directory === directory) ?? null;
-    const folderFiles = await this.api.listFolderFiles(directory);
-    this.setState({ folder, folderFiles });
-  }
-
-  private async loadRound(id: number): Promise<void> {
-    const [round, roundMoves, roundPreviews] = await Promise.all([
-      this.api.getRound(id),
-      this.api.listRoundMoves(id),
-      this.api.listRoundPreview(id)
-    ]);
-    this.setState({ round, roundMoves, roundPreviews });
-  }
-}
-
-function isDiskFile(value: unknown): value is DiskFile {
-  return typeof value === 'object' && value !== null && 'path' in value && typeof value.path === 'string';
 }

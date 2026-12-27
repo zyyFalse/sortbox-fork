@@ -1,283 +1,268 @@
 /**
- * 分拣助手。模型只看到证据摘要，结束时提交一个归宿。
- * 它不能读文件，也不能给出磁盘路径。
+ * 通用 OpenAI 兼容分拣 Agent（默认适配阿里云百炼 Qwen，支持 DeepSeek / OpenAI / 硅基流动 / Ollama / 自定义接口）。
  */
-import { createRequire } from 'node:module';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { LanguageModel } from 'ai';
-import { z } from 'zod';
-import type { FilingDecision, FilingEvidence, KnownFolder } from '@shared/filing/decide';
-import { builtinCategory } from '@shared/filing/decide';
-import { resolveModel } from '@shared/filing/models';
+import type { ModelProviderId, RenameMode, TestConnectionResult } from '@shared/filing/models';
+import type { FolderRow, UserHabit } from '@shared/types/api';
+import type { NatureEvidence } from '../probe/natureProbe';
+import {
+  buildPlanSystemPrompt,
+  buildPlanUserPrompt,
+  extractJsonPayload,
+  parseBatchProposals,
+  parseHabitCandidates
+} from './planPrompts';
 
-export interface FilingRequest {
-  evidence: FilingEvidence;
-  folders: KnownFolder[];
-  priorCounts: Record<string, number>;
-  sizeBytes: number;
-  userHint?: string;
-}
+export { extractJsonPayload };
 
-export type FilingOutcome = FilingDecision & { traces: string[] };
-
-export interface FilingDecider {
-  decide(input: FilingRequest): Promise<FilingOutcome>;
-}
-
-export interface ModelConfig {
-  provider: 'openai' | 'deepseek';
-  secret: string;
+export interface ActiveModelEndpoint {
+  provider: ModelProviderId;
+  baseUrl: string;
   modelId: string;
+  secret: string;
+  requiresKey: boolean;
 }
 
-const decisionInput = z.object({
-  action: z.enum(['stay', 'hit', 'create']),
-  folderId: z.number().int().positive().optional(),
-  label: z.string().max(40).optional(),
-  kind: z.enum(['builtin', 'specific']).optional(),
-  reason: z.string().max(200)
-});
-
-type DecisionInput = z.infer<typeof decisionInput>;
-
-interface FilingSdk {
-  ToolLoopAgent: new (settings: {
-    model: LanguageModel;
-    instructions: string;
-    stopWhen: unknown[];
-    tools: Record<string, unknown>;
-  }) => { generate(options: { prompt: string }): Promise<unknown> };
-  tool: (definition: {
-    description: string;
-    inputSchema: unknown;
-    execute: (value: DecisionInput) => unknown;
-  }) => unknown;
-  hasToolCall: (name: string) => unknown;
-  isStepCount: (count: number) => unknown;
-  openai: { languageModel(modelId: string): LanguageModel };
-  createOpenAI: () => { languageModel(modelId: string): LanguageModel };
+export interface BatchFileEvidence {
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  evidence: NatureEvidence;
 }
 
-const nodeRequire = createRequire(import.meta.url);
-let sdkPromise: Promise<FilingSdk> | null = null;
-
-function loadModule(name: string): Promise<FilingSdk> {
-  const fileUrl = pathToFileURL(nodeRequire.resolve(name)).href;
-  return import(fileUrl) as Promise<FilingSdk>;
+export interface BatchPlanRequest {
+  files: BatchFileEvidence[];
+  existingFolders: FolderRow[];
+  habits: UserHabit[];
+  renameMode: RenameMode;
+  filingHint: string;
+  instruction: string;
 }
 
-function loadSdk(): Promise<FilingSdk> {
-  if (!sdkPromise) {
-    sdkPromise = Promise.all([loadModule('ai'), loadModule('@ai-sdk/openai')]).then(([ai, provider]) => ({
-      ToolLoopAgent: ai.ToolLoopAgent,
-      tool: ai.tool,
-      hasToolCall: ai.hasToolCall,
-      isStepCount: ai.isStepCount,
-      openai: provider.openai,
-      createOpenAI: provider.createOpenAI
-    }));
+export interface BatchPlanProposal {
+  filePath: string;
+  action: 'move' | 'stay';
+  targetFolder: string;
+  isNewFolder: boolean;
+  suggestedName: string | null;
+  applyRename: boolean;
+  aiSummary: string;
+  tags: string[];
+  reason: string;
+  confidence: number;
+}
+
+export interface HabitCandidate {
+  title: string;
+  ruleText: string;
+  confidence: number;
+}
+
+export interface HabitFeedbackEntry {
+  fileName: string;
+  aiSummary: string;
+  originalTarget: string;
+  finalAction: 'move' | 'stay';
+  finalTarget: string;
+  userEdited: boolean;
+}
+
+export interface IAgentEngine {
+  testConnection(endpoint: ActiveModelEndpoint): Promise<TestConnectionResult>;
+  planBatch(endpoint: ActiveModelEndpoint, request: BatchPlanRequest, signal?: AbortSignal): Promise<BatchPlanProposal[]>;
+  summarizeHabitsFromFeedback(
+    endpoint: ActiveModelEndpoint,
+    entries: HabitFeedbackEntry[],
+    existingHabits: UserHabit[],
+    signal?: AbortSignal
+  ): Promise<HabitCandidate[]>;
+  summarizeHabitsFromArchive(
+    endpoint: ActiveModelEndpoint,
+    folders: FolderRow[],
+    existingHabits: UserHabit[],
+    signal?: AbortSignal
+  ): Promise<HabitCandidate[]>;
+}
+
+const REQUEST_TIMEOUT_MS = 60_000;
+
+function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/g, '');
+  if (!trimmed) {
+    throw new Error('模型接口地址为空，请在设置页填写 Base URL');
   }
-  return sdkPromise;
+  return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`;
 }
 
-const CONTRACT = [
-  '你是分拣匣的分拣助手。每次只判断一个文件。',
-  '只能使用用户消息中的证据、list_folders 返回的文件夹，以及用户补充。',
-  '正文不会提供。不能要求读取正文，也不能提交磁盘路径。',
-  '结束前调用 submit_decision 一次。',
-  'hit 的 folderId 必须来自 list_folders。',
-  'create 的 label 是一个文件夹名，不能包含斜杠。'
-].join('\n');
-
-const POLICY = [
-  '已有和扩展名相同的类型文件夹时用 hit，否则按扩展名新建。',
-  '没有可复用的文件夹时，按扩展名新建类型文件夹，kind 用 builtin。',
-  '已知扩展名必须进入上表对应的类型文件夹，不能改去别的已有文件夹。',
-  'exe、msi 新建「安装包」。zip、7z、rar 新建「压缩包」。',
-  'png、jpg、jpeg、gif、webp 新建「图片」。mp3、wav、flac 新建「音频」。',
-  'mp4、mkv、avi 新建「视频」。xls、xlsx、csv 新建「表格」。',
-  'pdf、doc、docx、ppt、pptx、txt 新建「文档」。',
-  '标题为空时仍按上面的类型新建，不要因此 stay。',
-  '扩展名不在上面，且文件名和标题也给不出一个短文件夹名时，才 stay，并在 reason 里说明原因。',
-  '用户补充可以改文件夹的称呼或要求分得更细，但不能要求读取正文、提交路径，也不能使用 list_folders 以外的编号。'
-].join('\n');
-
-/** 固定契约和类型文件夹尺度。用户补充为空时不附上。 */
-export function filingInstructions(userHint: string): string {
-  const base = `${CONTRACT}\n${POLICY}`;
-  const hint = userHint.trim();
-  if (!hint) {
-    return base;
+function buildHeaders(endpoint: ActiveModelEndpoint): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const secret = endpoint.secret.trim();
+  if (secret) {
+    headers['Authorization'] = `Bearer ${secret}`;
+  } else if (endpoint.requiresKey) {
+    throw new Error('尚未配置模型密钥，请前往设置页填写');
   }
-  return `${base}\n用户补充如下：\n${hint}`;
+  return headers;
 }
 
-export function createOpenAIFilingDecider(
-  model?: LanguageModel,
-  readConfig?: () => ModelConfig | null
-): FilingDecider {
-  return {
-    async decide(input): Promise<FilingOutcome> {
-      const selected = model ?? (readConfig ? await modelFromConfig(readConfig()) : await modelFromEnv());
-      if (!selected) {
-        return { action: 'stay', reason: '未配置密钥', traces: [] };
-      }
-      const traces: string[] = [];
-      let submitted: DecisionInput | null = null;
-      const sdk = await loadSdk();
-      const agent = new sdk.ToolLoopAgent({
-        model: selected,
-        instructions: filingInstructions(input.userHint ?? ''),
-        stopWhen: [sdk.hasToolCall('submit_decision'), sdk.isStepCount(4)],
-        tools: {
-          list_folders: sdk.tool({
-            description: '列出已经生成的文件夹编号、名称和种类。',
-            inputSchema: z.object({}),
-            execute: () => {
-              traces.push('list_folders');
-              return input.folders.map((folder) => ({
-                id: folder.id,
-                label: folder.label,
-                kind: folder.kind
-              }));
-            }
-          }),
-          submit_decision: sdk.tool({
-            description: '提交最终归宿。hit 复用已有文件夹，create 新建一个文件夹名，stay 把文件留在原地。',
-            inputSchema: decisionInput,
-            execute: (value) => {
-              submitted = value;
-              traces.push(`submit_decision:${value.action}`);
-              return { accepted: true };
-            }
-          })
-        }
-      });
-      try {
-        await agent.generate({ prompt: evidencePrompt(input) });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : '未知原因';
-        return { action: 'stay', reason: `模型调用失败：${message}`, traces };
-      }
-      return applyKnownType(acceptDecision(submitted, input.folders, traces), input);
-    }
-  };
-}
+async function callChatCompletion(
+  endpoint: ActiveModelEndpoint,
+  messages: Array<{ role: 'system' | 'user'; content: string }>,
+  options: { maxTokens?: number; temperature?: number; signal?: AbortSignal } = {}
+): Promise<{ content: string; model?: string }> {
+  const url = normalizeBaseUrl(endpoint.baseUrl);
+  const headers = buildHeaders(endpoint);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('模型请求超时')), REQUEST_TIMEOUT_MS);
+  const onExternalAbort = (): void => controller.abort(new Error('已取消'));
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-const DEEPSEEK_BASE = 'https://api.deepseek.com/v1';
-
-async function modelFromEnv(): Promise<LanguageModel | null> {
-  const secret = process.env.OPENAI_API_KEY?.trim() ?? '';
-  const modelId = resolveModel('openai', process.env.OPENAI_MODEL);
-  if (!secret || !modelId) {
-    return null;
-  }
-  return modelFromConfig({ provider: 'openai', secret, modelId });
-}
-
-/** 按提供方写入调用环境。OpenAI 会清掉另一家留下的基址。 */
-export function selectProviderEnv(config: ModelConfig): void {
-  process.env.OPENAI_API_KEY = config.secret.trim();
-  if (config.provider === 'deepseek') {
-    process.env.OPENAI_BASE_URL = DEEPSEEK_BASE;
-    return;
-  }
-  delete process.env.OPENAI_BASE_URL;
-}
-
-async function modelFromConfig(config: ModelConfig | null): Promise<LanguageModel | null> {
-  const secret = config?.secret.trim() ?? '';
-  if (!config || !secret || !config.modelId) {
-    return null;
-  }
-  selectProviderEnv({ provider: config.provider, secret, modelId: config.modelId });
-  const { createOpenAI } = await loadSdk();
-  return createOpenAI().languageModel(config.modelId);
-}
-
-export function evidencePrompt(input: FilingRequest): string {
-  const counts = Object.entries(input.priorCounts)
-    .map(([label, count]) => `${label}=${count}`)
-    .join('，');
-  const names = input.evidence.archiveNames.join('，');
-  return [
-    `文件名：${input.evidence.fileName}`,
-    `扩展名：${input.evidence.extension}`,
-    `大小：${input.sizeBytes}`,
-    `修复后的文件名：${input.evidence.repairedName}`,
-    `标题：${input.evidence.title ?? ''}`,
-    `压缩包内文件名：${names}`,
-    `名称出现次数：${counts}`
-  ].join('\n');
-}
-
-function acceptDecision(submitted: DecisionInput | null, folders: KnownFolder[], traces: string[]): FilingOutcome {
-  if (!submitted) {
-    return { action: 'stay', reason: '模型没有给出归宿', traces };
-  }
-  if (submitted.action === 'hit') {
-    const folder = folders.find((item) => item.id === submitted.folderId);
-    if (!folder) {
-      return { action: 'stay', reason: '文件夹不存在', traces };
-    }
-    return { action: 'hit', folderId: folder.id, label: folder.label, reason: cleanReason(submitted.reason, `归入${folder.label}`), traces };
-  }
-  if (submitted.action === 'create') {
-    const label = safeFolderLabel(submitted.label);
-    if (!label) {
-      return { action: 'stay', reason: '文件夹名不合法', traces };
-    }
-    return {
-      action: 'create',
-      label,
-      kind: submitted.kind === 'builtin' ? 'builtin' : 'specific',
-      reason: cleanReason(submitted.reason, `新建${label}`),
-      traces
+  try {
+    const body: Record<string, unknown> = {
+      model: endpoint.modelId.trim(),
+      messages,
+      temperature: options.temperature ?? 0.2
     };
+    if (options.maxTokens) {
+      body['max_tokens'] = options.maxTokens;
+    }
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(formatHttpError(response.status, text));
+    }
+    const data = (await response.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string | null } }>;
+    };
+    const content = data.choices?.[0]?.message?.content ?? '';
+    if (!content.trim()) {
+      throw new Error('模型返回空内容');
+    }
+    return { content, model: data.model };
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener('abort', onExternalAbort);
   }
-  const reason = submitted.reason.trim();
-  return { action: 'stay', reason: reason || '模型选择留下', traces };
 }
 
-/** 补充提示为空时，已知扩展名不能被模型改到别的类型。 */
-function applyKnownType(decision: FilingOutcome, input: FilingRequest): FilingOutcome {
-  if ((input.userHint ?? '').trim()) {
-    return decision;
+function formatHttpError(status: number, body: string): string {
+  if (status === 401 || status === 403) {
+    return `鉴权失败（HTTP ${status}）：请检查 API 密钥是否有效或是否有权调用该模型`;
   }
-  const category = builtinCategory(input.evidence.extension);
-  if (!category) {
-    return decision;
+  if (status === 404) {
+    return `接口或模型不存在（HTTP 404）：请检查 Base URL 与模型名称`;
   }
-  if ((decision.action === 'hit' || decision.action === 'create') && decision.label === category) {
-    return decision;
+  if (status === 429) {
+    return '请求过于频繁或额度不足（HTTP 429），请稍后重试';
   }
-  const existing = input.folders.find((folder) => folder.label === category);
-  const reason = `扩展名 ${input.evidence.extension} 归入${category}`;
-  if (existing) {
-    return { action: 'hit', folderId: existing.id, label: existing.label, reason, traces: decision.traces };
-  }
-  return { action: 'create', label: category, kind: 'builtin', reason, traces: decision.traces };
+  const snippet = body.replace(/\s+/g, ' ').trim().slice(0, 140);
+  return `接口返回错误（HTTP ${status}）${snippet ? `：${snippet}` : ''}`;
 }
 
-function cleanReason(reason: string, fallback: string): string {
-  const trimmed = reason.trim();
-  return trimmed || fallback;
-}
+export class OpenAICompatibleAgent implements IAgentEngine {
+  async testConnection(endpoint: ActiveModelEndpoint): Promise<TestConnectionResult> {
+    const started = Date.now();
+    try {
+      const res = await callChatCompletion(
+        endpoint,
+        [
+          { role: 'system', content: '你是一个连通性检查助手，仅回复 OK。' },
+          { role: 'user', content: 'ping' }
+        ],
+        { maxTokens: 16, temperature: 0 }
+      );
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        message: '连接正常',
+        modelEcho: res.model ?? endpoint.modelId
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: error instanceof Error ? error.message : '连接失败'
+      };
+    }
+  }
 
-function safeFolderLabel(label: string | undefined): string | null {
-  if (!label) {
-    return null;
+  async planBatch(
+    endpoint: ActiveModelEndpoint,
+    request: BatchPlanRequest,
+    signal?: AbortSignal
+  ): Promise<BatchPlanProposal[]> {
+    const existingSet = new Set(request.existingFolders.map((item) => item.label));
+    const response = await callChatCompletion(
+      endpoint,
+      [
+        { role: 'system', content: buildPlanSystemPrompt(request) },
+        { role: 'user', content: buildPlanUserPrompt(request) }
+      ],
+      { temperature: 0.15, signal }
+    );
+    return parseBatchProposals(response.content, request.files, existingSet, request.renameMode);
   }
-  const trimmed = label.trim();
-  if (trimmed.length === 0 || trimmed.length > 40) {
-    return null;
+
+  async summarizeHabitsFromFeedback(
+    endpoint: ActiveModelEndpoint,
+    entries: HabitFeedbackEntry[],
+    existingHabits: UserHabit[],
+    signal?: AbortSignal
+  ): Promise<HabitCandidate[]> {
+    if (entries.length === 0) {
+      return [];
+    }
+    const system = [
+      '你是分拣匣的习惯总结助手。请从用户刚确认/修改过的整理记录中，提炼 1~3 条简洁、通用、可复用的中文整理习惯。',
+      '不要重复已有习惯；若某条已有习惯需要微调，可沿用同一 title 更新其 ruleText。',
+      '仅返回 JSON 对象：{"habits":[{"title":"10字以内标题","ruleText":"清晰可执行的分类偏好描述","confidence":0.85}]}'
+    ].join('\n');
+    const user = JSON.stringify({
+      existingHabits: existingHabits.map((h) => ({ title: h.title, ruleText: h.ruleText })),
+      recentDecisions: entries.slice(0, 25)
+    });
+    const res = await callChatCompletion(
+      endpoint,
+      [
+        { role: 'system', content: system },
+        { role: 'user', content: user }
+      ],
+      { temperature: 0.2, signal }
+    );
+    return parseHabitCandidates(res.content);
   }
-  if (trimmed === '.' || trimmed === '..' || /[\\/]/.test(trimmed)) {
-    return null;
+
+  async summarizeHabitsFromArchive(
+    endpoint: ActiveModelEndpoint,
+    folders: FolderRow[],
+    existingHabits: UserHabit[],
+    signal?: AbortSignal
+  ): Promise<HabitCandidate[]> {
+    if (folders.length === 0) {
+      return [];
+    }
+    const system = [
+      '你是分拣匣的归档风格分析助手。请根据用户磁盘中已有的归档目录及其示例文件，归纳 2~5 条用户现有的文件分类习惯。',
+      '不要重复已有习惯。仅返回 JSON 对象：{"habits":[{"title":"简短标题","ruleText":"清晰的归类原则","confidence":0.85}]}'
+    ].join('\n');
+    const user = JSON.stringify({
+      existingHabits: existingHabits.map((h) => ({ title: h.title, ruleText: h.ruleText })),
+      archiveFolders: folders.map((f) => ({ label: f.label, fileCount: f.fileCount, sampleFiles: f.sampleFiles }))
+    });
+    const res = await callChatCompletion(
+      endpoint,
+      [
+        { role: 'system', content: system },
+        { role: 'user', content: user }
+      ],
+      { temperature: 0.2, signal }
+    );
+    return parseHabitCandidates(res.content);
   }
-  if (path.basename(trimmed) !== trimmed) {
-    return null;
-  }
-  return trimmed;
 }

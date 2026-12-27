@@ -1,51 +1,60 @@
-/** 根层：还在初始化，还是已经进入主窗。 */
+/** 根层导航：初次引导向导 vs 主工作台外壳。 */
 export const RootNavigationConstant = {
   INITIALIZATION: 'Initialization',
   MAIN: 'Main'
 } as const;
 
-/** 左侧六个菜单。归宿页叫文件夹。 */
+/** 左侧主导航菜单（8 个核心功能区）。 */
 export const MenuNavigationConstant = {
   DASHBOARD: 'Dashboard',
-  PENDING: 'Pending',
-  LOGS: 'Logs',
-  LIBRARY: 'Library',
+  PLAN_REVIEW: 'PlanReview',
+  INBOX: 'Inbox',
   FOLDERS: 'Folders',
+  LIBRARY: 'Library',
+  HABITS: 'Habits',
+  HISTORY: 'History',
   SETTINGS: 'Settings'
 } as const;
 
-/** 从菜单页再点进去的详情层。 */
+/** 内容详情栈页面（支持多层 pushContent / goBack）。 */
 export const ContentNavigationConstant = {
   FOLDER_DETAIL: 'FolderDetail',
   FILE_DETAIL: 'FileDetail',
-  ROUND_DETAIL: 'RoundDetail',
-  RESULT: 'Result'
+  ROUND_DETAIL: 'RoundDetail'
 } as const;
 
-export const MENU_ORDER = [
-  'Dashboard',
-  'Pending',
-  'Logs',
-  'Library',
-  'Folders',
-  'Settings'
+export const PRIMARY_MENU_ORDER = [
+  MenuNavigationConstant.DASHBOARD,
+  MenuNavigationConstant.PLAN_REVIEW,
+  MenuNavigationConstant.INBOX,
+  MenuNavigationConstant.FOLDERS,
+  MenuNavigationConstant.LIBRARY,
+  MenuNavigationConstant.HABITS,
+  MenuNavigationConstant.HISTORY
 ] as const;
 
-export const MENU_LABEL: Record<(typeof MENU_ORDER)[number], string> = {
-  Dashboard: '控制台',
-  Pending: '整理目录',
-  Logs: '处理记录',
+export const MENU_ORDER = [...PRIMARY_MENU_ORDER, MenuNavigationConstant.SETTINGS] as const;
+
+export type MenuKey = (typeof MENU_ORDER)[number];
+
+export const MENU_LABEL: Record<MenuKey, string> = {
+  Dashboard: '工作台',
+  PlanReview: '分拣方案',
+  Inbox: '待整理目录',
+  Folders: '归档目录',
   Library: '资料库',
-  Folders: '文件夹',
+  Habits: '整理习惯',
+  History: '处理记录',
   Settings: '设置'
 };
 
-/** 初始化、六个菜单、四个内容页，共 11 个入口。 */
+/** 初始化引导（1）+ 主菜单（8）+ 内容详情（3），共 12 个真实页面入口。 */
 export const PAGE_KEYS = [
   RootNavigationConstant.INITIALIZATION,
   ...MENU_ORDER,
   ContentNavigationConstant.FOLDER_DETAIL,
   ContentNavigationConstant.FILE_DETAIL,
-  ContentNavigationConstant.ROUND_DETAIL,
-  ContentNavigationConstant.RESULT
+  ContentNavigationConstant.ROUND_DETAIL
 ] as const;
+
+export type PageKey = (typeof PAGE_KEYS)[number];

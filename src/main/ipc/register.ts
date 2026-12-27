@@ -1,94 +1,68 @@
 import { ipcMain } from 'electron';
-import type { FilingApi } from '@shared/types/api';
+import type { SaveModelConfigInput } from '@shared/filing/models';
+import type { HabitInput, LibraryQuery, PlanItemPatch } from '@shared/types/api';
+import type { SortboxBackend } from '../app/SortboxBackend';
 
-const METHODS: Array<keyof FilingApi> = [
-  'getSetup',
-  'completeSetup',
-  'pickDirectory',
-  'dashboard',
-  'runNow',
-  'stopRun',
-  'setWatch',
-  'setDryRun',
-  'listFolders',
-  'listFolderFiles',
-  'listWatchFiles',
-  'listRounds',
-  'listPending',
-  'listMoves',
-  'listMaterials',
-  'getMaterial',
-  'getFolder',
-  'getRound',
-  'listRoundMoves',
-  'listRoundPreview',
-  'getModelSettings',
-  'saveModelSettings'
-];
+type Handler = (args: unknown[]) => Promise<unknown>;
 
-export function registerIpc(api: FilingApi): void {
-  ipcMain.removeHandler('filing:invoke');
-  ipcMain.handle('filing:invoke', async (_event, payload: { method: keyof FilingApi; args: unknown[] }) => {
-    if (!METHODS.includes(payload.method)) {
-      throw new Error('未知方法');
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+export function registerIpc(backend: SortboxBackend): void {
+  const routes: Record<string, Handler> = {
+    'workspace.getDashboard': () => backend.getDashboard(),
+    'workspace.listWorkspaces': () => backend.listWorkspaces(),
+    'workspace.saveWorkspace': (a) =>
+      backend.saveWorkspace(str(a[0]), str(a[1]), str(a[2]), typeof a[3] === 'number' ? a[3] : undefined),
+    'workspace.selectWorkspace': (a) => backend.selectWorkspace(Number(a[0])),
+    'workspace.deleteWorkspace': (a) => backend.deleteWorkspace(Number(a[0])),
+    'workspace.pickDirectory': (a) => backend.pickDirectory(str(a[0])),
+    'workspace.listInboxFiles': () => backend.listInboxFiles(),
+    'workspace.revealInExplorer': (a) => backend.revealInExplorer(str(a[0])),
+
+    'plan.generatePlan': (a) => backend.generatePlan(str(a[0])),
+    'plan.getActivePlan': () => backend.getActivePlan(),
+    'plan.getPlan': (a) => backend.getPlan(Number(a[0])),
+    'plan.listPlans': () => backend.listPlans(),
+    'plan.updatePlanItem': (a) => backend.updatePlanItem(Number(a[0]), Number(a[1]), a[2] as PlanItemPatch),
+    'plan.mergeNewFolder': (a) => backend.mergeNewFolder(Number(a[0]), str(a[1]), str(a[2])),
+    'plan.setAllChecked': (a) => backend.setAllChecked(Number(a[0]), a[1] === true),
+    'plan.setAllRename': (a) => backend.setAllRename(Number(a[0]), a[1] === true),
+    'plan.executePlan': (a) => backend.executePlan(Number(a[0]), a[1] === true),
+    'plan.cancelActiveTask': () => backend.cancelActiveTask(),
+
+    'archive.listFolders': () => backend.listFolders(),
+    'archive.listFolderFiles': (a) => backend.listFolderFiles(typeof a[0] === 'string' ? a[0] : ''),
+    'archive.listRounds': () => backend.listRounds(),
+    'archive.getRoundDetail': (a) => backend.getRoundDetail(Number(a[0])),
+    'archive.undoRound': (a) => backend.undoRound(Number(a[0])),
+
+    'library.queryMaterials': (a) => backend.queryMaterials(a[0] as LibraryQuery),
+    'library.getMaterialDetail': (a) => backend.getMaterialDetail(Number(a[0])),
+    'library.findMaterialByPath': (a) => backend.findMaterialByPath(typeof a[0] === 'string' ? a[0] : ''),
+
+    'habit.listHabits': () => backend.listHabits(),
+    'habit.createHabit': (a) => backend.createHabit(a[0] as HabitInput),
+    'habit.updateHabit': (a) => backend.updateHabit(Number(a[0]), a[1] as Partial<HabitInput>),
+    'habit.deleteHabit': (a) => backend.deleteHabit(Number(a[0])),
+    'habit.learnFromPlan': (a) => backend.learnFromPlan(Number(a[0])),
+    'habit.learnFromArchive': () => backend.learnFromArchive(),
+
+    'model.getConfig': () => backend.getConfig(),
+    'model.saveConfig': (a) => backend.saveConfig(a[0] as SaveModelConfigInput),
+    'model.testConnection': (a) => backend.testConnection(a[0] as Partial<SaveModelConfigInput> | undefined),
+
+    'watch.getStatus': () => backend.getStatus(),
+    'watch.setWatching': (a) => backend.setWatching(a[0] === true)
+  };
+
+  ipcMain.removeHandler('sortbox:invoke');
+  ipcMain.handle('sortbox:invoke', async (_event, payload: { channel: string; args: unknown[] }) => {
+    const handler = routes[payload.channel];
+    if (!handler) {
+      throw new Error(`未知服务调用：${payload.channel}`);
     }
-    switch (payload.method) {
-      case 'getSetup':
-        return api.getSetup();
-      case 'completeSetup':
-        return api.completeSetup(String(payload.args[0]), String(payload.args[1]));
-      case 'pickDirectory':
-        return api.pickDirectory(typeof payload.args[0] === 'string' ? payload.args[0] : '');
-      case 'dashboard':
-        return api.dashboard();
-      case 'runNow':
-        return api.runNow();
-      case 'stopRun':
-        return api.stopRun();
-      case 'setWatch':
-        return api.setWatch(payload.args[0] === true);
-      case 'setDryRun':
-        return api.setDryRun(payload.args[0] === true);
-      case 'listFolders':
-        return api.listFolders();
-      case 'listFolderFiles':
-        return api.listFolderFiles(typeof payload.args[0] === 'string' ? payload.args[0] : '');
-      case 'listWatchFiles':
-        return api.listWatchFiles();
-      case 'listRounds':
-        return api.listRounds();
-      case 'listPending':
-        return api.listPending();
-      case 'listMoves':
-        return api.listMoves();
-      case 'listMaterials':
-        return api.listMaterials(typeof payload.args[0] === 'string' ? payload.args[0] : '');
-      case 'getMaterial':
-        return api.getMaterial(Number(payload.args[0]));
-      case 'getFolder':
-        return api.getFolder(Number(payload.args[0]));
-      case 'getRound':
-        return api.getRound(Number(payload.args[0]));
-      case 'listRoundMoves':
-        return api.listRoundMoves(Number(payload.args[0]));
-      case 'listRoundPreview':
-        return api.listRoundPreview(Number(payload.args[0]));
-      case 'getModelSettings':
-        return api.getModelSettings();
-      case 'saveModelSettings': {
-        const providerArg = payload.args[0];
-        const modelArg = payload.args[1];
-        const secretArg = payload.args[2];
-        const hintArg = payload.args[3];
-        return api.saveModelSettings(
-          typeof providerArg === 'string' ? providerArg : '',
-          typeof modelArg === 'string' ? modelArg : '',
-          typeof secretArg === 'string' ? secretArg : '',
-          typeof hintArg === 'string' ? hintArg : undefined
-        );
-      }
-      default:
-        throw new Error('未知方法');
-    }
+    return handler(Array.isArray(payload.args) ? payload.args : []);
   });
 }

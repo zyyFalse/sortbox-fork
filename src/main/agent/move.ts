@@ -1,8 +1,8 @@
 /**
- * 唯一允许改动用户文件位置的函数。
- * 同名不覆盖。跨盘复制失败时留下源文件。
+ * 唯一允许改动用户磁盘文件位置的模块。
+ * 同名不覆盖（自动追加 _2），跨盘复制后核对文件大小再删除源文件；支持事务级安全撤销与空目录清理。
  */
-import { copyFile, mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pathKey } from '../core/paths';
 import { withSuffix } from '../model/naming';
@@ -64,9 +64,36 @@ export async function moveFile(
     try {
       await unlink(actualPath);
     } catch {
-      // 半截目标可能还没出现。源文件仍然留在原地。
+      // 半截目标可能尚未写入，源文件仍保留在原处。
     }
     const reason = error instanceof Error ? error.message : '未知原因';
     throw new FileActionError(`跨盘移动失败：${reason}`);
+  }
+}
+
+/** 安全撤销移动：仅当归档文件仍存在时移回原路径，避免覆盖后来的同名文件。 */
+export async function restoreFile(
+  currentAbs: string,
+  originalAbs: string
+): Promise<{ restoredPath: string }> {
+  const exists = await stat(currentAbs).catch(() => null);
+  if (!exists?.isFile()) {
+    throw new FileActionError('归档文件已不存在或已被手动移走');
+  }
+  const moved = await moveFile(currentAbs, originalAbs);
+  return { restoredPath: moved.actualPath };
+}
+
+/** 仅当新建的归档目录在撤销后完全为空时才清理该目录。 */
+export async function removeDirIfEmpty(dirAbs: string): Promise<boolean> {
+  const entries = await readdir(dirAbs).catch(() => null);
+  if (!entries || entries.length > 0) {
+    return false;
+  }
+  try {
+    await rmdir(dirAbs);
+    return true;
+  } catch {
+    return false;
   }
 }

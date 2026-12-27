@@ -1,13 +1,14 @@
 {
   "name": "sortbox-fork",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "分拣匣文件夹复用",
+  "description": "分拣匣 2.0 —— 本地 AI 文件整理工作台",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "ensure:sqlite": "node scripts/ensure-electron-sqlite.mjs",
+    "dev": "node scripts/ensure-electron-sqlite.mjs && electron-vite dev",
     "build": "electron-vite build",
-    "start": "electron-vite preview",
+    "start": "node scripts/ensure-electron-sqlite.mjs && electron-vite preview",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run --coverage",

@@ -1,7 +1,10 @@
+/**
+ * 轻量 IoC 容器（ServiceLocator）：集中注册与解析所有业务服务、导航服务与视图模型。
+ */
 export class ServiceLocator {
   private readonly items = new Map<string, unknown>();
 
-  register(token: string, service: unknown): void {
+  register<T>(token: string, service: T): void {
     this.items.set(token, service);
   }
 
@@ -11,5 +14,9 @@ export class ServiceLocator {
       throw new Error(`未注册的服务：${token}`);
     }
     return service as T;
+  }
+
+  has(token: string): boolean {
+    return this.items.has(token);
   }
 }
